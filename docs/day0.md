@@ -9,20 +9,41 @@ cargo run
 You'll see something like:
 
 ```
-produced   0  (bucket depth 7/8)
-produced  25  (bucket depth 8/8)
-WARN bucket FULL at item 26 -- producer is now waiting on the drain
-batch #1: writing 25 rows  (sig00000 .. sig00024)
+INFO bucket holds 8 items, DB write costs ~200ms
+INFO batch #1: writing 25 rows  (sig00000 .. sig00024)
+INFO batch #2: writing 25 rows  (sig00025 .. sig00049)
+INFO timer fired -> flushing partial batch
+INFO batch #3: writing 1 rows  (sig00050 .. sig00050)
 ...
-consumer finished: wrote 300 rows in 12 batches, checkpoint = slot 199
+INFO producer finished: sent 300 txns
+INFO consumer finished: wrote 300 rows in 14 batches, checkpoint = slot 199
 ```
 
-Read the output and answer: **which side was faster, and where did the items wait?**
+Now do this bit of arithmetic:
 
-You should see the producer get stuck around item 26. That's not a bug.
-The drain (200ms per batch) is slower than the hose (2ms per item), so the
-bucket fills and the hose is forced to slow down. That is **backpressure**,
-and it is the reason the real indexer doesn't fall over.
+- 300 transactions, one every 2ms = **600ms** of producing.
+- 14 batches, 200ms each = **2,800ms** of writing.
+- The program actually takes about **2.8 seconds**.
+
+The producer *wanted* to finish in 600ms but took 2.8s. It spent 2.2 seconds
+**waiting**. That waiting is backpressure: the drain (200ms per batch) is
+slower than the hose (2ms per item), the bucket fills, and `send().await` parks
+the producer until there's room.
+
+Nothing was lost — all 300 rows got written. The cost was time, not data.
+
+### See the bucket for yourself
+
+The bucket is real; the code just doesn't print it. Add these two lines inside
+`produce()`, right after the `send`:
+
+```rust
+let depth = CHANNEL_SIZE - tx.capacity();
+info!("sent {i:>3}  bucket depth {depth}/{CHANNEL_SIZE}");
+```
+
+Run again. You'll see it climb to `8/8` and stay pinned there — that's the
+moment the producer is blocked. Delete the lines afterwards.
 
 ## Exercises (do these in order — 45 min total)
 
@@ -76,11 +97,12 @@ answer — it's a real interview question, and now you've seen it with your own 
 
 | This file | The real indexer |
 |---|---|
-| `produce()` | Yellowstone gRPC subscription |
-| `mpsc::channel(8)` | the in-memory event buffer |
+| the gRPC stream (the hose) | Solana itself — you can't slow it down |
+| `produce()` (the hand holding the hose) | the Yellowstone gRPC subscription task |
+| `mpsc::channel(8)` (the bucket) | the in-memory event buffer |
 | `consume()` + `select!` | the ingestion pipeline loop |
 | `write_batch()` | `sqlx` INSERT with `ON CONFLICT` |
-| `last_slot` | the `indexer_state` row |
+| `last_slot` (the note on the wall) | the `indexer_state` row |
 | exercise 3's `dropped` counter | the `dlq` table |
 
 ## Checkpoint

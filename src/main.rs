@@ -3,7 +3,17 @@
 //! Solana produces transactions faster than Postgres can store them.
 //! This program is the smallest possible version of that problem:
 //!
-//!   PRODUCER (fire hose)  -->  CHANNEL (bucket)  -->  CONSUMER (drain)
+//!   SOLANA (the fire hose, endless, fast)
+//!        |
+//!   PRODUCER (your code, holding the hose)
+//!        |
+//!        v
+//!   CHANNEL (a bucket, holds only 8 items)
+//!        |
+//!   CONSUMER (your code, carrying water to the drain)
+//!        |
+//!        v
+//!   POSTGRES (the drain, slow)
 //!
 //! Run it, watch the numbers, then do the exercises in docs/day0.md.
 //! Every piece of the real indexer is just a bigger version of this file.
@@ -11,7 +21,7 @@
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::info;
 
 // ---------------------------------------------------------------------------
 // Knobs. Change these and re-run -- that is the entire exercise.
@@ -86,40 +96,22 @@ async fn main() {
 }
 
 // ---------------------------------------------------------------------------
-// PRODUCER -- the fire hose. In the real thing: Yellowstone gRPC stream.
+// PRODUCER -- your hand, holding the hose. (Real thing: Yellowstone gRPC.)
 // ---------------------------------------------------------------------------
-
+//
+// That's it. Six lines. Read them slowly.
+//
+//   line 1: ask the bucket for space. If it's full, .await PAUSES this whole
+//           function until someone takes an item out. That pause is backpressure.
+//   line 2: pretend we just got a transaction from Solana.
+//   line 3: the hose produces one drop every 2ms.
+//
+// When the loop ends, `tx` is dropped, which tells the consumer "no more data".
 async fn produce(tx: mpsc::Sender<Txn>) {
-    let mut blocked_at = None;
-    let mut peak_depth = 0usize;
-
     for i in 0..TOTAL_ITEMS {
-        let txn = Txn::fake(i);
-
-        // .await here is the magic. If the bucket is full, the producer
-        // PAUSES. That is backpressure -- the hose slows down to match the drain.
-        tx.send(txn).await.expect("consumer died");
-
-        // depth = how many items are waiting in the bucket right now
-        let depth = CHANNEL_SIZE - tx.capacity();
-        peak_depth = peak_depth.max(depth);
-        if depth == CHANNEL_SIZE && blocked_at.is_none() {
-            blocked_at = Some(i);
-            warn!("bucket FULL at item {i} -- producer is now waiting on the drain");
-        }
-
-        if i % 25 == 0 {
-            info!("produced {i:>3}  (bucket depth {depth}/{CHANNEL_SIZE})");
-        }
-
+        tx.send(Txn::fake(i)).await.expect("consumer died");
         tokio::time::sleep(PRODUCE_EVERY).await;
     }
-
-    info!(
-        "producer finished: sent {TOTAL_ITEMS} txns, peak bucket depth {peak_depth}/{CHANNEL_SIZE}, first blocked at {:?}",
-        blocked_at
-    );
-    // Dropping `tx` closes the channel, which is how the consumer knows to stop.
 }
 
 // ---------------------------------------------------------------------------
