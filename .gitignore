@@ -1,0 +1,12 @@
+# secrets -- NEVER commit .env
+.env
+.env.*
+!.env.example
+
+/target
+**/*.rs.bk
+*.log
+
+# sqlx offline cache IS committed (it lets CI build without a database)
+# but the per-developer temp files are not:
+.sqlx/*.json.tmp

@@ -1,0 +1,17 @@
+[package]
+name = "solana-indexer"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+# Day 0 has only 3 dependencies on purpose.
+# Every dep here exists to solve one problem -- nothing is here "for later".
+[dependencies]
+# tokio = the async runtime. Gives us tasks ("lightweight threads") and the
+# mpsc channel that acts as our bucket. This is the whole engine.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+# tracing = structured logging. You will want this on day 1 when you're
+# debugging a live gRPC stream at 3am. We start using it now so it's normal.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
