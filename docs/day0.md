@@ -10,13 +10,12 @@ You'll see something like:
 
 ```
 INFO bucket holds 8 items, DB write costs ~200ms
-INFO batch #1: writing 25 rows  (sig00000 .. sig00024)
-INFO batch #2: writing 25 rows  (sig00025 .. sig00049)
-INFO timer fired -> flushing partial batch
-INFO batch #3: writing 1 rows  (sig00050 .. sig00050)
+INFO writing 25 rows  (from sig00000)
+INFO writing 25 rows  (from sig00025)
+INFO writing 1 rows  (from sig00050)
+INFO writing 25 rows  (from sig00051)
 ...
-INFO producer finished: sent 300 txns
-INFO consumer finished: wrote 300 rows in 14 batches, checkpoint = slot 199
+INFO consumer finished: wrote 300 rows, checkpoint = slot 199
 ```
 
 Now do this bit of arithmetic:

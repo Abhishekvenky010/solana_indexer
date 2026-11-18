@@ -115,76 +115,88 @@ async fn produce(tx: mpsc::Sender<Txn>) {
 }
 
 // ---------------------------------------------------------------------------
-// CONSUMER -- the drain. In the real thing: decode + batch + INSERT to Postgres.
+// CONSUMER -- the carrier. Decides WHEN to make a trip to the drain.
 // ---------------------------------------------------------------------------
-
+//
+// Layer 0 would be 3 lines: read one, write one, repeat.
+//   while let Some(txn) = rx.recv().await { write_batch(txn).await; }
+//
+// We add two things on top:
+//   * a PILE (batch) so one trip carries many rows instead of one
+//   * a TIMER so a small pile still gets carried instead of sitting forever
+//
+// `select!` is how we watch both at once: the bucket and the clock.
 async fn consume(mut rx: mpsc::Receiver<Txn>) {
     let mut batch: Vec<Txn> = Vec::with_capacity(MAX_BATCH);
-    let mut batch_no = 0usize;
     let mut total_written = 0usize;
-    let mut last_slot = 0u64; // the "checkpoint"
+    let mut last_slot = 0u64; // the checkpoint: the last row we actually wrote
 
-    // Fires every FLUSH_EVERY. Interval's first tick is immediate,
-    // so we burn it once before the loop to avoid a spurious flush.
+    // Fires every FLUSH_EVERY. The first tick is immediate, so we burn it once.
     let mut ticker = tokio::time::interval(FLUSH_EVERY);
-    // While we're busy writing, ticks pile up. Default behaviour is "Burst":
-    // the moment we're free, all the missed ticks fire at once and we flush
-    // a nearly-empty batch repeatedly. "Skip" is what a real flush timer wants.
+    // While we're busy writing, ticks pile up. The default ("Burst") fires all
+    // of them at once when we're free, flushing nearly-empty batches. Skip them.
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ticker.tick().await;
 
     loop {
         tokio::select! {
-            // Branch 1: new data arrived
+            // ---------------- door 1: something arrived in the bucket ----------
             maybe = rx.recv() => {
                 match maybe {
                     Some(txn) => {
                         last_slot = txn.slot;
                         batch.push(txn);
 
+                        // pile is full -> make a trip
                         if batch.len() >= MAX_BATCH {
-                            write_batch(&mut batch, &mut batch_no, &mut total_written).await;
+                            total_written += write_batch(&mut batch).await;
                         }
                     }
-                    // Every producer hung up and the bucket is empty -> we're done.
+                    // Producer is gone AND the bucket is empty -> we're done.
                     None => {
-                        write_batch(&mut batch, &mut batch_no, &mut total_written).await;
+                        total_written += write_batch(&mut batch).await;
                         break;
                     }
                 }
             }
 
-            // Branch 2: timer fired -- flush a partial batch so it isn't stuck
+            // ---------------- door 2: the clock ticked -------------------------
             _ = ticker.tick() => {
                 if !batch.is_empty() {
-                    info!("timer fired -> flushing partial batch");
-                    write_batch(&mut batch, &mut batch_no, &mut total_written).await;
+                    total_written += write_batch(&mut batch).await;
                 }
             }
         }
     }
 
-    info!(
-        "consumer finished: wrote {total_written} rows in {batch_no} batches, checkpoint = slot {last_slot}"
-    );
+    info!("consumer finished: wrote {total_written} rows, checkpoint = slot {last_slot}");
 }
 
-/// Pretend to persist a batch. In the real indexer this is one `sqlx` call:
-///     INSERT INTO pump_fun_trades (...) VALUES (...), (...) ON CONFLICT DO NOTHING
-async fn write_batch(batch: &mut Vec<Txn>, batch_no: &mut usize, total: &mut usize) {
+// ---------------------------------------------------------------------------
+// WRITE_BATCH -- the trip. Decides HOW the data gets saved.
+// ---------------------------------------------------------------------------
+//
+// Two jobs, in this order: 1) save the pile, 2) empty the pile.
+// Never swap them. "Forget, then save" loses data with no error.
+//
+// Returns how many rows it wrote, so the caller can keep a total.
+async fn write_batch(batch: &mut Vec<Txn>) -> usize {
     if batch.is_empty() {
-        return;
+        return 0;
     }
 
-    *batch_no += 1;
     let n = batch.len();
-    let first = batch.first().map(|t| t.signature.clone()).unwrap_or_default();
-    let last = batch.last().map(|t| t.signature.clone()).unwrap_or_default();
+    // The signature is the idempotency key on day 3: (signature, ix_index) is
+    // the primary key, so replaying a batch can never create duplicates.
+    let first = &batch[0].signature;
+    info!("writing {n} rows  (from {first})");
 
-    info!("batch #{batch_no}: writing {n} rows  ({first} .. {last})");
+    // On day 3 this becomes, inside ONE transaction:
+    //   INSERT ... ON CONFLICT DO NOTHING   (the rows)
+    //   UPDATE indexer_state SET last_slot  (the checkpoint)
+    //   COMMIT                              (both or neither)
+    tokio::time::sleep(DB_WRITE_COST).await;
 
-    tokio::time::sleep(DB_WRITE_COST).await; // <- slow drain lives here
-
-    *total += n;
-    batch.clear();
+    batch.clear(); // empty the pile, keep the memory for the next trip
+    n
 }
