@@ -20,8 +20,15 @@
 
 use std::time::Duration;
 
+use anyhow::{Context, Result};
+use futures::StreamExt;
 use tokio::sync::mpsc;
-use tracing::info;
+use tracing::{info, warn};
+use yellowstone_grpc_client::GeyserGrpcClient;
+use yellowstone_grpc_proto::prelude::{
+    subscribe_update::UpdateOneof, CommitmentLevel, SubscribeRequest,
+    SubscribeRequestFilterTransactions,
+};
 
 // ---------------------------------------------------------------------------
 // Knobs. Change these and re-run -- that is the entire exercise.
@@ -69,7 +76,10 @@ impl Txn {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> Result<()> {
+    // Load .env if there is one. Missing file is not an error.
+    dotenvy::dotenv().ok();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -90,28 +100,117 @@ async fn main() {
     let consumer = tokio::spawn(consume(rx));
 
     // `join!` waits for both. If either panics we'd see it here.
-    let _ = tokio::join!(producer, consumer);
+    let (producer_result, _) = tokio::join!(producer, consumer);
+
+    // A task that panicked or returned an error should not look like success.
+    producer_result.context("producer task failed")??;
 
     info!("done. in the real indexer the program would keep running forever.");
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// PRODUCER -- your hand, holding the hose. (Real thing: Yellowstone gRPC.)
+// PRODUCER -- your hand, holding the hose.
 // ---------------------------------------------------------------------------
 //
-// That's it. Six lines. Read them slowly.
+// Two versions of the same function:
+//   * GRPC_URL set   -> the real Yellowstone gRPC stream
+//   * GRPC_URL empty -> the day 0 pretend-faucet
 //
-//   line 1: ask the bucket for space. If it's full, .await PAUSES this whole
-//           function until someone takes an item out. That pause is backpressure.
-//   line 2: pretend we just got a transaction from Solana.
-//   line 3: the hose produces one drop every 2ms.
-//
-// When the loop ends, `tx` is dropped, which tells the consumer "no more data".
-async fn produce(tx: mpsc::Sender<Txn>) {
+// Notice both end with `tx.send(...).await`. That is the only line that
+// matters. Everything else is where the transaction came from.
+async fn produce(tx: mpsc::Sender<Txn>) -> Result<()> {
+    match std::env::var("GRPC_URL") {
+        Ok(url) if !url.trim().is_empty() => produce_grpc(tx, url).await,
+        _ => {
+            warn!("GRPC_URL not set -> mock mode (fake transactions)");
+            produce_mock(tx).await
+        }
+    }
+}
+
+// ---- day 0: the pretend faucet --------------------------------------------
+async fn produce_mock(tx: mpsc::Sender<Txn>) -> Result<()> {
     for i in 0..TOTAL_ITEMS {
-        tx.send(Txn::fake(i)).await.expect("consumer died");
+        tx.send(Txn::fake(i)).await.context("consumer died")?;
         tokio::time::sleep(PRODUCE_EVERY).await;
     }
+    Ok(())
+}
+
+// ---- day 1: the real hose -------------------------------------------------
+//
+// The shape is identical to produce_mock. The differences are:
+//   1. the loop is `while let Some(update) = stream.next().await`
+//      instead of `for i in 0..TOTAL_ITEMS` -- the network decides when to stop
+//   2. there is no sleep() -- gRPC sets the pace, not us
+//   3. a `?` where a bad message could appear, because the stream can error
+async fn produce_grpc(tx: mpsc::Sender<Txn>, url: String) -> Result<()> {
+    info!("connecting to gRPC at {url}");
+
+    let x_token = std::env::var("GRPC_X_TOKEN").ok().filter(|t| !t.is_empty());
+
+    let mut client = GeyserGrpcClient::build_from_shared(url)?
+        .x_token(x_token)?
+        .connect()
+        .await
+        .context("could not connect (check GRPC_URL / GRPC_X_TOKEN)")?;
+
+    // What do we want the server to send us?
+    // One filter called "all": every non-vote, successful transaction.
+    let mut transactions = std::collections::HashMap::new();
+    transactions.insert(
+        "all".to_string(),
+        SubscribeRequestFilterTransactions {
+            vote: Some(false),   // skip vote transactions: 60%+ of the chain
+            failed: Some(false), // skip reverted transactions
+            ..Default::default()
+        },
+    );
+
+    let request = SubscribeRequest {
+        transactions,
+        commitment: Some(CommitmentLevel::Confirmed as i32),
+        ..Default::default()
+    };
+
+    // `sink` must stay alive for as long as we read. Dropping it ends the
+    // subscription -- a classic "why did my stream stop?" bug.
+    let (_sink, mut stream) = client.subscribe_with_request(Some(request)).await?;
+
+    let mut seen = 0usize;
+    let started = std::time::Instant::now();
+
+    while let Some(message) = stream.next().await {
+        // Each message is a box with a label. Most boxes are not transactions
+        // (slots, pings, block metadata), so we look for the one we want.
+        let Some(UpdateOneof::Transaction(update)) = message?.update_oneof else {
+            continue;
+        };
+
+        let Some(info) = update.transaction else { continue };
+
+        // The signature is the transaction's ID. It's raw bytes on the wire.
+        let signature = bs58::encode(&info.signature).into_string();
+
+        info!(slot = update.slot, tx = %signature, "got a transaction");
+
+        tx.send(Txn { slot: update.slot, signature })
+            .await
+            .context("consumer died")?;
+
+        seen += 1;
+        if seen >= TOTAL_ITEMS {
+            break;
+        }
+    }
+
+    let secs = started.elapsed().as_secs_f64().max(0.001);
+    info!(
+        "producer finished: {seen} real transactions in {secs:.2}s ({:.0}/s)",
+        seen as f64 / secs
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

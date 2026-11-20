@@ -7,6 +7,10 @@ license = "MIT"
 # Day 0 has only 3 dependencies on purpose.
 # Every dep here exists to solve one problem -- nothing is here "for later".
 [dependencies]
+anyhow = "1"
+bs58 = "0.5"
+dotenvy = "0.15"
+futures = "0.3"
 # tokio = the async runtime. Gives us tasks ("lightweight threads") and the
 # mpsc channel that acts as our bucket. This is the whole engine.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
@@ -15,3 +19,5 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 # debugging a live gRPC stream at 3am. We start using it now so it's normal.
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+yellowstone-grpc-client = "17"
+yellowstone-grpc-proto = "14"
