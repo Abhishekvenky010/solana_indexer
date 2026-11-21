@@ -3,18 +3,21 @@
 //! Day 0: a bounded bucket between a fast producer and a slow consumer.
 //! Day 1: the producer is a real Yellowstone gRPC stream.
 //! Day 2: those bytes become domain events (this file is the wiring).
+//! Day 3: events are persisted, and a restart resumes from the checkpoint.
 //!
 //! The shape has not changed since day 0:
 //!
 //!   PRODUCER (gRPC) --send--> BUCKET --recv--> CONSUMER (decode + batch) --> DB
 //!
-//! Three modules, three jobs:
-//!   domain.rs   pure types, knows nothing
-//!   decoder.rs  bytes -> events, pure functions
-//!   main.rs     the wiring, the only place that knows about gRPC and Postgres
+//! Four modules, four jobs:
+//!   domain.rs   pure types, knows nothing, imports nothing
+//!   decoder.rs  bytes -> events, pure functions over domain
+//!   store.rs    events -> SQL, the only file that knows Postgres exists
+//!   main.rs     the wiring: gRPC in, Postgres out
 
 mod decoder;
 mod domain;
+mod store;
 
 use std::time::Duration;
 
@@ -28,6 +31,8 @@ use yellowstone_grpc_proto::prelude::{
     SubscribeRequestFilterTransactions, SubscribeUpdateTransactionInfo,
 };
 
+use sqlx::PgPool;
+
 use crate::domain::{RawIx, TokenTransfer, Txn};
 
 // ---------------------------------------------------------------------------
@@ -37,8 +42,8 @@ use crate::domain::{RawIx, TokenTransfer, Txn};
 /// How often the mock faucet produces (day 0 behaviour, kept for offline runs).
 const PRODUCE_EVERY: Duration = Duration::from_millis(2);
 
-/// Stop after this many transactions. Training wheels: day 3 removes it.
-const TOTAL_ITEMS: usize = 300;
+/// How many fake transactions mock mode produces.
+const MOCK_ITEMS: usize = 300;
 
 /// The bucket. Small on purpose so backpressure is visible.
 const CHANNEL_SIZE: usize = 64;
@@ -48,9 +53,6 @@ const MAX_BATCH: usize = 100;
 
 /// ...or when this much time passes, whichever comes first.
 const FLUSH_EVERY: Duration = Duration::from_millis(500);
-
-/// What one database write costs us (until day 3 makes it real).
-const DB_WRITE_COST: Duration = Duration::from_millis(200);
 
 // ---------------------------------------------------------------------------
 // main -- wiring only
@@ -73,15 +75,49 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    info!("starting: gRPC -> bucket -> decode -> batch");
+    info!("starting: gRPC -> bucket -> decode -> Postgres");
+
+    // Connect first, before we start reading the chain. If the database is
+    // unreachable we want to find out now, not after buffering 64 events.
+    let database_url = std::env::var("DATABASE_URL").context("DATABASE_URL is not set")?;
+
+    // Mock mode exists to work offline on decoding. Writing its fake rows to the
+    // real database would pollute it and -- worse -- move the checkpoint
+    // backwards to a fabricated slot. So: no gRPC, no database.
+    let live = std::env::var("GRPC_URL")
+        .map(|u| !u.trim().is_empty())
+        .unwrap_or(false);
+
+    let pool = if live {
+        Some(store::connect(&database_url).await?)
+    } else {
+        warn!("mock mode: transfers are fake and will NOT be persisted");
+        None
+    };
+
+    // The payoff of the checkpoint: a restart resumes where the last committed
+    // batch left off, instead of starting from the live tip and losing the gap.
+    let checkpoint = match &pool {
+        Some(p) => store::load_checkpoint(p).await?,
+        None => 0,
+    };
+    if checkpoint > 0 {
+        info!("resuming from slot {checkpoint}");
+    } else {
+        info!("no checkpoint yet -> starting at the live tip");
+    }
 
     let (tx, rx) = mpsc::channel::<Txn>(CHANNEL_SIZE);
 
-    let producer = tokio::spawn(produce(tx));
-    let consumer = tokio::spawn(consume(rx));
+    let producer = tokio::spawn(produce(tx, checkpoint));
+    let consumer = tokio::spawn(consume(rx, pool));
 
-    let (producer_result, _) = tokio::join!(producer, consumer);
-    producer_result.context("producer task failed")??;
+    let (producer_result, consumer_result) = tokio::join!(producer, consumer);
+
+    // A failure anywhere must not look like a clean exit. systemd restarts us,
+    // and the checkpoint means the restart loses nothing.
+    producer_result.context("producer task panicked")??;
+    consumer_result.context("consumer task panicked")??;
 
     info!("done.");
     Ok(())
@@ -91,9 +127,9 @@ async fn main() -> Result<()> {
 // PRODUCER -- where transactions come from
 // ---------------------------------------------------------------------------
 
-async fn produce(tx: mpsc::Sender<Txn>) -> Result<()> {
+async fn produce(tx: mpsc::Sender<Txn>, from_slot: u64) -> Result<()> {
     match std::env::var("GRPC_URL") {
-        Ok(url) if !url.trim().is_empty() => produce_grpc(tx, url).await,
+        Ok(url) if !url.trim().is_empty() => produce_grpc(tx, url, from_slot).await,
         _ => {
             warn!("GRPC_URL not set -> mock mode (fake transactions)");
             produce_mock(tx).await
@@ -105,7 +141,7 @@ async fn produce(tx: mpsc::Sender<Txn>) -> Result<()> {
 /// `TransferChecked`, so the decoder and the pipeline can be exercised with no
 /// network and no key.
 async fn produce_mock(tx: mpsc::Sender<Txn>) -> Result<()> {
-    for i in 0..TOTAL_ITEMS {
+    for i in 0..MOCK_ITEMS {
         tx.send(fake_txn(i))
             .await
             .context("consumer died")?;
@@ -140,7 +176,7 @@ fn fake_txn(i: usize) -> Txn {
 }
 
 /// The real hose.
-async fn produce_grpc(tx: mpsc::Sender<Txn>, url: String) -> Result<()> {
+async fn produce_grpc(tx: mpsc::Sender<Txn>, url: String, from_slot: u64) -> Result<()> {
     info!("connecting to gRPC at {url}");
 
     let x_token = std::env::var("GRPC_X_TOKEN").ok().filter(|t| !t.is_empty());
@@ -181,6 +217,9 @@ async fn produce_grpc(tx: mpsc::Sender<Txn>, url: String) -> Result<()> {
     let request = SubscribeRequest {
         transactions,
         commitment: Some(CommitmentLevel::Confirmed as i32),
+        // Resume slightly behind the checkpoint rather than exactly on it.
+        // Re-reading a slot is free (idempotent writes); missing one is not.
+        from_slot: (from_slot > 0).then_some(from_slot.saturating_sub(1)),
         ..Default::default()
     };
 
@@ -208,8 +247,13 @@ async fn produce_grpc(tx: mpsc::Sender<Txn>, url: String) -> Result<()> {
         .context("consumer died")?;
 
         seen += 1;
-        if seen >= TOTAL_ITEMS {
-            break;
+
+        // Training wheels are gone: by default this runs until you stop it.
+        // For tests, MAX_TXNS=500 makes it exit after 500 transactions.
+        if let Some(limit) = max_txns() {
+            if seen >= limit {
+                break;
+            }
         }
     }
 
@@ -219,6 +263,15 @@ async fn produce_grpc(tx: mpsc::Sender<Txn>, url: String) -> Result<()> {
         seen as f64 / secs
     );
     Ok(())
+}
+
+/// Optional cap for test runs: `MAX_TXNS=500`. Unset or 0 = run forever.
+fn max_txns() -> Option<usize> {
+    std::env::var("MAX_TXNS")
+        .ok()?
+        .parse::<usize>()
+        .ok()
+        .filter(|n| *n > 0)
 }
 
 /// Turn the wire format into our own `RawIx` list.
@@ -269,13 +322,14 @@ fn extract_instructions(info: &SubscribeUpdateTransactionInfo) -> Vec<RawIx> {
 }
 
 // ---------------------------------------------------------------------------
-// CONSUMER -- decode, then batch
+// CONSUMER -- decode, batch, persist
 // ---------------------------------------------------------------------------
 
-async fn consume(mut rx: mpsc::Receiver<Txn>) {
+async fn consume(mut rx: mpsc::Receiver<Txn>, pool: Option<PgPool>) -> Result<()> {
     let mut batch: Vec<TokenTransfer> = Vec::with_capacity(MAX_BATCH);
     let mut total_txns = 0usize;
     let mut total_events = 0usize;
+    let mut total_written = 0usize;
     let mut last_slot = 0u64; // the checkpoint
 
     let mut ticker = tokio::time::interval(FLUSH_EVERY);
@@ -290,19 +344,18 @@ async fn consume(mut rx: mpsc::Receiver<Txn>) {
                         total_txns += 1;
                         last_slot = txn.slot;
 
-                        // Decode. Most instructions are not ours; that's normal.
                         let events = decoder::decode(&txn);
                         total_events += events.len();
 
                         if !events.is_empty() {
                             batch.extend(events);
                             if batch.len() >= MAX_BATCH {
-                                write_batch(&mut batch).await;
+                                total_written += flush(pool.as_ref(), &mut batch, last_slot).await?;
                             }
                         }
                     }
                     None => {
-                        write_batch(&mut batch).await;
+                        total_written += flush(pool.as_ref(), &mut batch, last_slot).await?;
                         break;
                     }
                 }
@@ -310,7 +363,7 @@ async fn consume(mut rx: mpsc::Receiver<Txn>) {
 
             _ = ticker.tick() => {
                 if !batch.is_empty() {
-                    write_batch(&mut batch).await;
+                    total_written += flush(pool.as_ref(), &mut batch, last_slot).await?;
                 }
             }
         }
@@ -318,29 +371,38 @@ async fn consume(mut rx: mpsc::Receiver<Txn>) {
 
     info!(
         "consumer finished: {total_txns} txns in, {total_events} transfers decoded, \
-         {} kept, checkpoint = slot {last_slot}",
-        total_events
+         {total_written} rows written, checkpoint = slot {last_slot}"
     );
+    Ok(())
 }
 
-/// Persist a batch. Day 3 replaces the sleep with sqlx.
-async fn write_batch(batch: &mut Vec<TokenTransfer>) -> usize {
+/// Hand the batch to Postgres.
+///
+/// The `?` here is a deliberate policy: if the database keeps failing we stop
+/// with a non-zero exit instead of quietly dropping rows. Dropping data is
+/// worse than missing a few seconds of uptime.
+async fn flush(
+    pool: Option<&PgPool>,
+    batch: &mut Vec<TokenTransfer>,
+    last_slot: u64,
+) -> Result<usize> {
     if batch.is_empty() {
-        return 0;
+        return Ok(0);
     }
 
     let n = batch.len();
-    let sample = &batch[0];
 
-    info!(
-        "writing {n} transfers | mint={} amount={} from={}",
-        sample.mint.as_deref().unwrap_or("?"),
-        sample.amount,
-        sample.from
-    );
+    let Some(pool) = pool else {
+        info!("(mock) would write {n} transfers, slot {last_slot}");
+        batch.clear();
+        return Ok(0);
+    };
 
-    tokio::time::sleep(DB_WRITE_COST).await;
+    let inserted = store::save_batch(pool, batch, last_slot).await?;
+    let duplicates = n.saturating_sub(inserted as usize);
+
+    info!("batch: {n} transfers -> {inserted} new, {duplicates} duplicate, slot {last_slot}");
 
     batch.clear();
-    n
+    Ok(inserted as usize)
 }
