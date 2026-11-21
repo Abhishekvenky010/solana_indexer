@@ -102,6 +102,42 @@
 Rule: **domain and ports never import a vendor crate.** If a `sqlx` type
 appears above the adapters layer, the design has leaked.
 
+### Layers are a rule, not a folder tree
+
+That diagram describes *dependency direction*. It is not an instruction to create
+those directories. Today the whole indexer is four files:
+
+```
+src/domain.rs    the domain layer       imports: nothing
+src/decoder.rs   a port + its impl      imports: domain only
+src/store.rs     an adapter             imports: sqlx, domain
+src/main.rs      composition root       imports: everything, owns the wiring
+```
+
+Same discipline, less furniture. The rule is testable, which is the point:
+
+```bash
+grep -n '^use' src/domain.rs     # must print nothing
+grep -n '^use' src/decoder.rs    # must only mention crate::domain
+```
+
+A file becomes a folder when it **needs children**, not when a diagram says it
+should:
+
+| When | What splits | Why |
+|---|---|---|
+| day 4 | `src/bin/api.rs` (new binary) | read path must not share a process with the write path |
+| day 6 | `decoder.rs` → `decoder/{mod,spl_token,pump_fun,accounts}.rs` | three programs to decode, not one |
+| day 7+ | `store.rs` → `store/{mod,transfers,state}.rs` | several tables, each with its own queries |
+
+Directories created before the code that fills them are scaffolding for a shape.
+Every one is a claim you have to defend — "why is `buffer` its own layer?" — and
+the weakest possible answer is "because that's how the pattern goes". Structure
+should follow the code that exists.
+
+This is a decision to state out loud in the README, because it is the first
+thing a reviewer notices when comparing this repo to a larger one.
+
 ## 4. Data model
 
 ```
