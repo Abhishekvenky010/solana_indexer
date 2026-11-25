@@ -1,7 +1,7 @@
 # Target architecture
 
 > Status: **target**, not current. Revised as we build.
-> Current state: day 1 (gRPC producer → bucket → batching writer, no database).
+> Current state: day 4 (gRPC → decode → Neon; read-only axum API in its own binary).
 > Update this file whenever reality diverges from it. That's the point of it.
 
 ## 1. The whole system
@@ -126,7 +126,7 @@ should:
 
 | When | What splits | Why |
 |---|---|---|
-| day 4 | `src/bin/api.rs` (new binary) | read path must not share a process with the write path |
+| day 4 ✅ | `src/lib.rs` + `src/bin/api.rs` | two binaries need a shared crate; read path must not share a process with the write path |
 | day 6 | `decoder.rs` → `decoder/{mod,spl_token,pump_fun,accounts}.rs` | three programs to decode, not one |
 | day 7+ | `store.rs` → `store/{mod,transfers,state}.rs` | several tables, each with its own queries |
 
