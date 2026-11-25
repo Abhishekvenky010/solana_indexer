@@ -186,7 +186,7 @@ async fn health(State(state): State<AppState>) -> Result<Json<Health>, ApiError>
 }
 
 // ---------------------------------------------------------------------------
-// TODO(you) #1 -- GET /stats
+// GET /stats -- how much data, how fresh
 // ---------------------------------------------------------------------------
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -231,7 +231,7 @@ async fn stats(State(state): State<AppState>) -> Result<Json<Stats>, ApiError> {
 }
 
 // ---------------------------------------------------------------------------
-// TODO(you) #2 -- GET /transfers
+// GET /transfers -- the feed (the one to understand)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -323,7 +323,7 @@ async fn transfers(
 }
 
 // ---------------------------------------------------------------------------
-// TODO(you) #3 -- GET /transfers/{signature}
+// GET /transfers/{signature} -- one transaction
 // ---------------------------------------------------------------------------
 
 async fn transfers_by_signature(
