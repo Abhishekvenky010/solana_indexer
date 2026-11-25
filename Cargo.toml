@@ -3,19 +3,30 @@ name = "solana-indexer"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+# Two binaries now (the indexer and the API). Without this, `cargo run` refuses
+# to guess which one you meant.
+default-run = "solana-indexer"
 
 # Day 0 has only 3 dependencies on purpose.
 # Every dep here exists to solve one problem -- nothing is here "for later".
 [dependencies]
 anyhow = "1"
+# axum = the HTTP layer (day 4). Small, tower-based, and async-native, so it
+# shares the tokio runtime instead of dragging in a second one.
+axum = "0.8.9"
 bs58 = "0.5"
 dotenvy = "0.15"
 futures = "0.3"
 rustls = { version = "0.23", features = ["ring"] }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "bigdecimal", "chrono"] }
+# serde = turn Rust structs into JSON. `derive` generates the impls.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "bigdecimal", "chrono", "macros"] }
 # tokio = the async runtime. Gives us tasks ("lightweight threads") and the
 # mpsc channel that acts as our bucket. This is the whole engine.
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+#   net + signal were added on day 4: the API needs a TCP listener (net) and
+#   Ctrl-C handling (signal).
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
 
 # tracing = structured logging. You will want this on day 1 when you're
 # debugging a live gRPC stream at 3am. We start using it now so it's normal.

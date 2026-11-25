@@ -15,9 +15,9 @@
 //!   store.rs    events -> SQL, the only file that knows Postgres exists
 //!   main.rs     the wiring: gRPC in, Postgres out
 
-mod decoder;
-mod domain;
-mod store;
+// The modules live in the library crate (`src/lib.rs`) so that `bin/api.rs` can
+// use them too. A binary cannot import from another binary.
+use solana_indexer::{decoder, store};
 
 use std::time::Duration;
 
@@ -33,7 +33,7 @@ use yellowstone_grpc_proto::prelude::{
 
 use sqlx::PgPool;
 
-use crate::domain::{RawIx, TokenTransfer, Txn};
+use solana_indexer::domain::{RawIx, TokenTransfer, Txn};
 
 // ---------------------------------------------------------------------------
 // Knobs
