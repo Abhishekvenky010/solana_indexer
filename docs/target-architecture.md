@@ -1,7 +1,7 @@
 # Target architecture
 
 > Status: **target**, not current. Revised as we build.
-> Current state: day 4 (gRPC → decode → Neon; read-only axum API in its own binary).
+> Current state: day 5 (gRPC → decode → Neon; read-only axum API; Next.js dashboard).
 > Update this file whenever reality diverges from it. That's the point of it.
 
 ## 1. The whole system
