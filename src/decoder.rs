@@ -158,7 +158,11 @@ mod tests {
 
     #[test]
     fn transfer_has_no_mint() {
-        let t = txn(SPL_TOKEN, &["src", "dst", "auth"], amount_bytes(IX_TRANSFER, 7));
+        let t = txn(
+            SPL_TOKEN,
+            &["src", "dst", "auth"],
+            amount_bytes(IX_TRANSFER, 7),
+        );
         let out = decode(&t);
 
         assert_eq!(out.len(), 1);
@@ -168,7 +172,11 @@ mod tests {
 
     #[test]
     fn ignores_unknown_programs() {
-        let t = txn("SomeOtherProgram", &["a", "b", "c"], amount_bytes(IX_TRANSFER, 1));
+        let t = txn(
+            "SomeOtherProgram",
+            &["a", "b", "c"],
+            amount_bytes(IX_TRANSFER, 1),
+        );
         assert!(decode(&t).is_empty());
     }
 
@@ -188,7 +196,11 @@ mod tests {
 
     #[test]
     fn accepts_token_2022() {
-        let t = txn(TOKEN_2022, &["src", "dst", "auth"], amount_bytes(IX_TRANSFER, 5));
+        let t = txn(
+            TOKEN_2022,
+            &["src", "dst", "auth"],
+            amount_bytes(IX_TRANSFER, 5),
+        );
         let out = decode(&t);
         assert_eq!(out[0].program, "token-2022");
     }

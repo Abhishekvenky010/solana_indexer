@@ -3,16 +3,18 @@
 //! Same rule as the producer: this is the edge of the system. `domain.rs` has
 //! never heard of Postgres and should stay that way.
 //!
-//! Two functions matter:
-//!   * `save_batch`  writes rows + checkpoint in ONE transaction
-//!   * `load_checkpoint` reads where to resume from
+//! Four functions matter:
+//!   * `save_batch`        writes rows + checkpoint in ONE transaction
+//!   * `insert_transfers`  writes rows only (DLQ replay; never moves the checkpoint)
+//!   * `set_checkpoint`    moves the checkpoint alone (after a DLQ write)
+//!   * `load_checkpoint`   reads where to resume from
 
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{PgPool, QueryBuilder};
 use sqlx::types::BigDecimal;
+use sqlx::{PgPool, QueryBuilder};
 
 use crate::domain::TokenTransfer;
 
@@ -52,13 +54,62 @@ pub async fn load_checkpoint(pool: &PgPool) -> Result<u64> {
 pub async fn save_batch(pool: &PgPool, batch: &[TokenTransfer], last_slot: u64) -> Result<u64> {
     let mut tx = pool.begin().await?;
 
+    let inserted = insert_rows(&mut tx, batch).await?;
+
+    // The checkpoint describes exactly what was just inserted, so it lives or
+    // dies with it.
+    sqlx::query("update indexer_state set last_slot = $1, updated_at = now() where id = 1")
+        .bind(last_slot as i64)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+
+    Ok(inserted)
+}
+
+/// Insert rows and leave the checkpoint untouched.
+///
+/// Used by the DLQ replay tool. Replaying an old batch must never drag the
+/// live checkpoint backwards, so this deliberately omits the `indexer_state`
+/// update that `save_batch` does. Same idempotency guarantee: a row that
+/// already exists is skipped.
+pub async fn insert_transfers(pool: &PgPool, batch: &[TokenTransfer]) -> Result<u64> {
+    let mut tx = pool.begin().await?;
+    let inserted = insert_rows(&mut tx, batch).await?;
+    tx.commit().await?;
+    Ok(inserted)
+}
+
+/// Move the checkpoint forward on its own.
+///
+/// Used only after a batch has been safely written to a dead-letter file: the
+/// rows are durable on disk, so the checkpoint may advance even though they are
+/// not in Postgres yet. If this call fails (the database is genuinely down),
+/// the caller stops -- the DLQ file is already on disk, so nothing is lost.
+pub async fn set_checkpoint(pool: &PgPool, last_slot: u64) -> Result<()> {
+    sqlx::query("update indexer_state set last_slot = $1, updated_at = now() where id = 1")
+        .bind(last_slot as i64)
+        .execute(pool)
+        .await
+        .context("could not advance checkpoint")?;
+
+    Ok(())
+}
+
+/// The multi-row INSERT itself, shared by both entry points above.
+///
+/// One statement for the whole batch: 100 rows in one round trip instead of
+/// 100. This is most of the performance of the whole indexer.
+async fn insert_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    batch: &[TokenTransfer],
+) -> Result<u64> {
     let mut qb = QueryBuilder::new(
         "insert into token_transfers \
          (signature, ix_index, slot, program, mint, source, destination, authority, amount, decimals) ",
     );
 
-    // One multi-row INSERT for the whole batch: 100 rows in one round trip
-    // instead of 100. This is most of the performance of the whole indexer.
     qb.push_values(batch, |mut b, t| {
         b.push_bind(&t.signature)
             .push_bind(t.ix_index as i32)
@@ -75,18 +126,5 @@ pub async fn save_batch(pool: &PgPool, batch: &[TokenTransfer], last_slot: u64) 
 
     qb.push(" on conflict (signature, ix_index) do nothing");
 
-    let inserted = qb.build().execute(&mut *tx).await?.rows_affected();
-
-    // The checkpoint describes exactly what was just inserted, so it lives or
-    // dies with it.
-    sqlx::query(
-        "update indexer_state set last_slot = $1, updated_at = now() where id = 1",
-    )
-    .bind(last_slot as i64)
-    .execute(&mut *tx)
-    .await?;
-
-    tx.commit().await?;
-
-    Ok(inserted)
+    Ok(qb.build().execute(&mut **tx).await?.rows_affected())
 }

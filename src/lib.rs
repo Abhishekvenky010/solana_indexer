@@ -15,4 +15,5 @@
 
 pub mod decoder;
 pub mod domain;
+pub mod metrics;
 pub mod store;

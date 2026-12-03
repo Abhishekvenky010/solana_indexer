@@ -202,4 +202,13 @@ Saying no is part of the design. Written down so it can be defended:
 - Single writer. Postgres write throughput is the ceiling; partitioning is the
   escape hatch.
 - Decoders are hand-written per protocol and can break when a program upgrades.
-- No automatic reorg rollback.
+- No automatic reorg rollback. Slot *regressions* are counted, not corrected.
+- Gap detection is partial: the stream is filtered, so an absence of updates is
+  not proof of a gap. `indexer_slot_distance_total` measures distance between
+  updates; `indexer_resume_fallbacks_total` counts the one hole we can prove
+  (checkpoint older than the provider's retention window).
+- The DLQ is a file on the indexer's disk, not a shared durable store. Replay is
+  manual (`cargo run --bin replay_dlq`) and only idempotent, not exactly-once.
+- A DLQ write advances the checkpoint because the rows are durable on disk, not
+  because they are in Postgres. `indexer_dlq_written_total > 0` means the
+  database and the table disagree until replay runs.

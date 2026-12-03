@@ -222,10 +222,9 @@ async fn stats(State(state): State<AppState>) -> Result<Json<Stats>, ApiError> {
     .fetch_one(&state.pool)
     .await?;
 
-    s.checkpoint =
-        sqlx::query_scalar::<_, i64>("select last_slot from indexer_state where id = 1")
-            .fetch_one(&state.pool)
-            .await?;
+    s.checkpoint = sqlx::query_scalar::<_, i64>("select last_slot from indexer_state where id = 1")
+        .fetch_one(&state.pool)
+        .await?;
 
     Ok(Json(s))
 }

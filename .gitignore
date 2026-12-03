@@ -7,6 +7,9 @@
 **/*.rs.bk
 *.log
 
+# dead-letter files from failed batches (runtime data, not source)
+/dlq
+
 # sqlx offline cache IS committed (it lets CI build without a database)
 # but the per-developer temp files are not:
 .sqlx/*.json.tmp
